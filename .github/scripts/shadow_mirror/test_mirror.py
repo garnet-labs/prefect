@@ -2,7 +2,7 @@ import datetime
 import unittest
 from unittest.mock import Mock, call
 
-from mirror import BRANCH, FORK, SOURCE, WORKFLOW, API, Mirror, replay_target
+from mirror import API, BRANCH, FORK, SOURCE, WORKFLOW, Mirror, replay_target
 
 HEAD = "b" * 40
 BASE_TIP = "a" * 40

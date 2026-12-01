@@ -178,12 +178,16 @@ class Mirror:
         path = f"pulls/{number}"
         try:
             pr = api.call(SOURCE, path)
-            live = pr["state"] == "open" or is_recent(pr["merged_at"], self.cutoff) or (
-                pr["merged_at"] is not None
-                and any(
-                    mirror["state"] == "open"
-                    and is_recent(mirror["created_at"], self.cutoff)
-                    for mirror in history.values()
+            live = (
+                pr["state"] == "open"
+                or is_recent(pr["merged_at"], self.cutoff)
+                or (
+                    pr["merged_at"] is not None
+                    and any(
+                        mirror["state"] == "open"
+                        and is_recent(mirror["created_at"], self.cutoff)
+                        for mirror in history.values()
+                    )
                 )
             )
             if live and dependency_bot(pr):
@@ -208,7 +212,7 @@ class Mirror:
             return self.close(history, "not an eligible recorded dependency change")
         upstream_head = pr["head"]["sha"]
         upstream_base = api.call(
-            SOURCE, f'compare/{pr["base"]["sha"]}...{upstream_head}?per_page=1'
+            SOURCE, f"compare/{pr['base']['sha']}...{upstream_head}?per_page=1"
         )["merge_base_commit"]["sha"]
         if api.dry_run:
             return {
@@ -223,7 +227,7 @@ class Mirror:
     def close(self, history, reason, keep=None):
         for pr in history.values():
             if pr["state"] == "open" and pr["number"] != keep and not self.api.dry_run:
-                self.api.write(f'pulls/{pr["number"]}', {"state": "closed"}, "PATCH")
+                self.api.write(f"pulls/{pr['number']}", {"state": "closed"}, "PATCH")
         return {"status": "skipped", "reason": reason}
 
     def replay(self, number, pr, files, upstream_base, history, target):
@@ -313,11 +317,9 @@ class Mirror:
         )
         data = {"title": title, "body": body}
         if existing:
-            result = api.write(f'pulls/{existing["number"]}', data, "PATCH")
+            result = api.write(f"pulls/{existing['number']}", data, "PATCH")
         else:
-            result = api.write(
-                "pulls", {**data, "head": head_ref, "base": base_ref}
-            )
+            result = api.write("pulls", {**data, "head": head_ref, "base": base_ref})
         self.close(history, "superseded", keep=result["number"])
         return {
             "status": "updated" if existing else "created",
