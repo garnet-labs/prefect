@@ -198,6 +198,8 @@ class Mirror:
                 raise
             return {"status": "skipped", "reason": "upstream PR not found"}
         if not live:
+            if pr["merged_at"] is not None:
+                return {"status": "skipped", "reason": "outside merged replay lookback"}
             return self.close(history, "source closed")
         if not dependency_bot(pr):
             return self.close(history, "not a Prefect Dependabot PR targeting main")

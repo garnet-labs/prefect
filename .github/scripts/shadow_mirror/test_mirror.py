@@ -1,8 +1,10 @@
 import datetime
+import io
 import unittest
-from unittest.mock import Mock, call
+from contextlib import redirect_stdout
+from unittest.mock import Mock, call, patch
 
-from mirror import API, BRANCH, FORK, SOURCE, WORKFLOW, Mirror, replay_target
+from mirror import API, BRANCH, FORK, SOURCE, WORKFLOW, Mirror, main, replay_target
 
 HEAD = "b" * 40
 BASE_TIP = "a" * 40
@@ -92,6 +94,34 @@ class SyncTest(unittest.TestCase):
                 self.assertEqual(self.mirror.sync(42)["status"], "skipped")
                 self.api.pages.assert_not_called()
                 self.api.write.assert_not_called()
+
+    def test_short_live_sweep_preserves_open_mirror_of_old_merge(self):
+        self.api.dry_run = False
+        self.api.dependency_candidates.return_value = []
+        self.api.pages.return_value = [
+            {
+                "number": 101,
+                "state": "open",
+                "created_at": self.pr["merged_at"],
+                "body": (
+                    f"<!-- garnet-shadow-mirror upstream=42 upstream_head={HEAD} "
+                    f"upstream_base={MERGE_BASE} -->"
+                ),
+                "head": {"repo": {"full_name": FORK}, "ref": "shadow/pr/python/42"},
+                "base": {"repo": {"full_name": FORK}, "ref": "shadow/base/python/42"},
+            }
+        ]
+        self.api.call.return_value = self.pr
+        with (
+            patch("mirror.API", return_value=self.api),
+            patch.dict("os.environ", {"SHADOW_MIRROR_TOKEN": "unused"}),
+            patch("sys.argv", ["mirror.py", "sync", "--lookback-days", "1"]),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(main(), 0)
+
+        self.api.call.assert_called_once_with(SOURCE, "pulls/42")
+        self.api.write.assert_not_called()
 
     def test_changed_source_snapshot_is_not_replayed(self):
         self.api.call.side_effect = [
