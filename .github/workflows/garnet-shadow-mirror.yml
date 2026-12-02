@@ -1,0 +1,77 @@
+name: Shadow dependency mirror
+
+on:
+  pull_request:
+    paths:
+      - .github/scripts/shadow_mirror/**
+      - .github/workflows/garnet-shadow-mirror.yml
+      - .github/workflows/garnet-record.yml
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      prs:
+        description: Optional space-separated upstream PR numbers
+        type: string
+      lookback_days:
+        description: Days of merged dependency changes to replay
+        default: "35"
+        type: string
+      dry_run:
+        description: Preview without writing to GitHub
+        default: true
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: shadow-dependency-mirror
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test shadow mirror
+        run: python3 -m unittest discover -s .github/scripts/shadow_mirror
+
+  sync:
+    if: github.repository == 'garnet-labs/prefect' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts/shadow_mirror
+          persist-credentials: false
+      - name: Sync dependency changes
+        shell: bash
+        env:
+          PRS: ${{ inputs.prs }}
+          LOOKBACK_DAYS: ${{ inputs.lookback_days || '35' }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          SHADOW_MIRROR_TOKEN: ${{ !inputs.dry_run && secrets.SHADOW_MIRROR_TOKEN || '' }}
+          GH_TOKEN: ${{ inputs.dry_run && github.token || '' }}
+        run: |
+          set -euo pipefail
+          args=(--lookback-days "$LOOKBACK_DAYS")
+          if [[ "$DRY_RUN" == true ]]; then
+            args+=(--dry-run)
+          elif [[ -z "$SHADOW_MIRROR_TOKEN" ]]; then
+            echo '::error::Set the SHADOW_MIRROR_TOKEN secret to a PAT with write access to Contents, Pull requests, Actions, and Workflows.'
+            exit 1
+          fi
+          read -r -a prs <<< "$PRS"
+          for pr in "${prs[@]}"; do
+            args+=(--pr "$pr")
+          done
+          python3 .github/scripts/shadow_mirror/mirror.py sync "${args[@]}"
