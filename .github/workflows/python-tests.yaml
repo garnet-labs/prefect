@@ -23,6 +23,7 @@ on:
   push:
     branches:
       - main
+      - "runtime-base/prefect-24177"
     paths:
       - .github/workflows/python-tests.yaml
       - "src/prefect/**/*.py"
@@ -269,6 +270,9 @@ jobs:
     if: ${{ github.event_name != 'repository_dispatch' }}
     needs: prepare-canonical-test-durations
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     name: >-
       Canonical Tests: group ${{ matrix.group }}/18 - python:${{ matrix.python-version }}, postgres:14
     timeout-minutes: 15
@@ -284,6 +288,9 @@ jobs:
         python-version: *python-test-versions
 
     steps:
+      - uses: garnet-org/action@24833a47c19aad605bb10bcd9b8cad8f318ca187 # v2.6.0
+        with:
+          job_index: ${{ strategy.job-index }}
       - *python-test-checkout
 
       - *python-test-setup-uv
