@@ -1,0 +1,64 @@
+---
+title: prefect-gitlab release notes
+sidebarTitle: prefect-gitlab
+description: Release notes for prefect-gitlab 0.3.2 through 0.4.0, including credential templating for repository URLs, updated prefect lower bounds, and the end of Python 3.10 support.
+---
+
+## 0.4.0
+
+_Released on December 10, 2026_
+
+**Breaking Changes**
+
+- Drop Python 3.10 support; `requires-python` is now `>=3.11` [#23324](https://github.com/PrefectHQ/prefect/pull/23324) by [@devin-ai-integration](https://github.com/apps/devin-ai-integration)
+
+**Bug Fixes**
+
+- Validate `GitLabRepository.git_depth` as greater than or equal to 1 [#24116](https://github.com/PrefectHQ/prefect/pull/24116) by [@vyagubov](https://github.com/vyagubov)
+
+  Pass `None` to fetch the full repository history.
+
+**Documentation**
+
+- Add full module titles and descriptions to the API reference [#24216](https://github.com/PrefectHQ/prefect/pull/24216) by [@zzstoatzz](https://github.com/zzstoatzz)
+- Link to the docs at `www.prefect.io/docs` [#23642](https://github.com/PrefectHQ/prefect/pull/23642) by [@maximearmstrong](https://github.com/maximearmstrong)
+- Regenerate API references with `mdxify>=0.2.45` to drop empty stubs [#22344](https://github.com/PrefectHQ/prefect/pull/22344) by [@zzstoatzz](https://github.com/zzstoatzz)
+
+**Maintenance**
+
+- Update Python classifiers and add Python 3.14 to integration tests [#23273](https://github.com/PrefectHQ/prefect/pull/23273) by [@vyagubov](https://github.com/vyagubov)
+
+---
+
+## 0.3.4
+
+_Released on February 12, 2026_
+
+**Maintenance**
+
+- Bump `prefect` lower bound to `>=3.6.17` [#20659](https://github.com/PrefectHQ/prefect/pull/20659) by [@desertaxle](https://github.com/desertaxle)
+
+---
+
+## 0.3.3
+
+_Released on February 03, 2026_
+
+**Documentation**
+
+- Remove Python 3.9 support [#19273](https://github.com/PrefectHQ/prefect/pull/19273) by [@desertaxle](https://github.com/desertaxle)
+
+**Other**
+
+- migrate git integrations from [@sync](https://github.com/sync)_compatible to [@async](https://github.com/async)_dispatch [#20407](https://github.com/PrefectHQ/prefect/pull/20407) by [@zzstoatzz](https://github.com/zzstoatzz)
+
+---
+
+## 0.3.2
+
+_Released on October 23, 2025_
+
+**Enhancements ➕➕**
+
+- Add method for templating credentials into a repository URL [#19236](https://github.com/PrefectHQ/prefect/pull/19236) by [@zzstoatzz](https://github.com/zzstoatzz)
+
