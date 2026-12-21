@@ -1,0 +1,1383 @@
+import asyncio
+import random
+from datetime import timedelta
+from typing import Any, Callable, List, Union
+from unittest import mock
+from uuid import UUID, uuid4
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from prefect.server.database import PrefectDBInterface
+from prefect.server.events import actions, triggers
+from prefect.server.events.models import automations
+from prefect.server.events.schemas.automations import (
+    Automation,
+    EventTrigger,
+    Firing,
+    Posture,
+    TriggerState,
+)
+from prefect.server.events.schemas.events import Event, ReceivedEvent
+from prefect.server.models import work_queues
+from prefect.server.schemas.actions import WorkQueueCreate
+from prefect.server.schemas.core import WorkQueue
+from prefect.settings import (
+    PREFECT_EVENTS_EXPIRED_BUCKET_BUFFER,
+    PREFECT_SERVER_EVENTS_CAUSAL_ORDERING,
+    temporary_settings,
+)
+from prefect.settings.context import get_current_settings
+from prefect.types._datetime import DateTime
+
+pytestmark = pytest.mark.clear_db
+
+
+@pytest.fixture
+def act(monkeypatch: pytest.MonkeyPatch) -> mock.AsyncMock:
+    mock_act = mock.AsyncMock()
+    monkeypatch.setattr("prefect.server.events.triggers.act", mock_act)
+    return mock_act
+
+
+@pytest.fixture
+async def work_queue(
+    session: AsyncSession,
+) -> WorkQueue:
+    work_queue = await work_queues.create_work_queue(
+        session=session,
+        work_queue=WorkQueueCreate(name="my-work-queue"),
+    )
+    await session.commit()
+    return work_queue
+
+
+@pytest.fixture
+async def unhealthy_work_queue_automation(
+    work_queue: WorkQueue,
+    cleared_buckets: None,
+    cleared_automations: None,
+    automations_session: AsyncSession,
+) -> Automation:
+    # Automation for issue 8871: https://github.com/PrefectHQ/prefect/issues/8871
+    automation = await automations.create_automation(
+        automations_session,
+        Automation(
+            name="Alert about unhealthy work queues",
+            description="Any work queues that are unhealthy for more than 2 hours",
+            trigger=EventTrigger(
+                match={
+                    "prefect.resource.id": f"prefect.work-queue.{work_queue.id}",
+                },
+                for_each={"prefect.resource.id"},
+                after={"prefect.work-queue.unhealthy"},
+                expect={"prefect.work-queue.healthy"},
+                posture=Posture.Proactive,
+                threshold=1,
+                within=timedelta(minutes=119),
+            ),
+            actions=[actions.DoNothing()],
+        ),
+    )
+    triggers.load_automation(automation)
+    await automations_session.commit()
+    return automation
+
+
+@pytest.fixture
+def work_queue_health_unhealthy(
+    work_queue: WorkQueue,
+    frozen_time: DateTime,
+) -> List[ReceivedEvent]:
+    events = [
+        Event(
+            occurred=frozen_time,
+            event="prefect.work-queue.unhealthy",
+            resource={"prefect.resource.id": f"prefect.work-queue.{work_queue.id}"},
+            related=[],
+            payload={},
+            id=uuid4(),
+        )
+    ]
+
+    return [event.receive() for event in events]
+
+
+@pytest.fixture
+def work_queue_health_healthy(
+    work_queue: WorkQueue,
+    frozen_time: DateTime,
+) -> List[ReceivedEvent]:
+    events = (
+        Event(
+            occurred=frozen_time,
+            event="prefect.work-queue.unhealthy",
+            resource={"prefect.resource.id": f"prefect.work-queue.{work_queue.id}"},
+            related=[],
+            payload={},
+            id=uuid4(),
+        ),
+        Event(
+            occurred=frozen_time + timedelta(minutes=20),
+            event="prefect.work-queue.healthy",
+            resource={"prefect.resource.id": f"prefect.work-queue.{work_queue.id}"},
+            related=[],
+            payload={},
+            id=uuid4(),
+        ),
+    )
+
+    return [event.receive() for event in events]
+
+
+async def test_alerts_work_queue_unhealthy(
+    unhealthy_work_queue_automation: Automation,
+    work_queue,
+    work_queue_health_unhealthy: List[ReceivedEvent],
+    act: mock.AsyncMock,
+    assert_acted_with: Callable[[Union[Firing, List[Firing]]], None],
+    frozen_time: DateTime,
+):
+    assert isinstance(unhealthy_work_queue_automation.trigger, EventTrigger)
+
+    for event in work_queue_health_unhealthy:
+        await triggers.reactive_evaluation(event)
+
+    await triggers.proactive_evaluation(
+        unhealthy_work_queue_automation.trigger,
+        frozen_time + timedelta(minutes=21),
+    )
+
+    act.assert_not_awaited()
+
+    await triggers.proactive_evaluation(
+        unhealthy_work_queue_automation.trigger,
+        frozen_time + timedelta(hours=2),
+    )
+
+    assert_acted_with(
+        Firing(
+            trigger=unhealthy_work_queue_automation.trigger,
+            trigger_states={TriggerState.Triggered},
+            triggered=frozen_time,  # type: ignore
+            triggering_labels={
+                "prefect.resource.id": f"prefect.work-queue.{work_queue.id}"
+            },
+            triggering_event=work_queue_health_unhealthy[-1],
+        ),
+    )
+
+
+async def test_does_not_alert_work_queue_went_healthy(
+    unhealthy_work_queue_automation: Automation,
+    work_queue_health_healthy: List[ReceivedEvent],
+    act: mock.AsyncMock,
+    frozen_time: DateTime,
+):
+    assert isinstance(unhealthy_work_queue_automation.trigger, EventTrigger)
+
+    for event in work_queue_health_healthy:
+        await triggers.reactive_evaluation(event)
+
+    await triggers.proactive_evaluation(
+        unhealthy_work_queue_automation.trigger,
+        frozen_time + timedelta(minutes=21),
+    )
+
+    act.assert_not_awaited()
+
+    await triggers.proactive_evaluation(
+        unhealthy_work_queue_automation.trigger,
+        frozen_time + timedelta(hours=2),
+    )
+
+    act.assert_not_awaited()
+
+
+@pytest.fixture
+async def reactive_immediate_expect_and_after(
+    cleared_buckets: None,
+    cleared_automations: None,
+    automations_session: AsyncSession,
+) -> Automation:
+    # Automation for https://github.com/PrefectHQ/nebula/issues/4201
+    # If we set `within` to 0, we can never react, because we'll never be "after" an
+    # event that we're also expecting
+    automation = await automations.create_automation(
+        automations_session,
+        Automation(
+            name="Both expect and after",
+            trigger=EventTrigger(
+                after={"some-event"},
+                expect={"some-event"},
+                posture=Posture.Reactive,
+                threshold=1,
+                within=timedelta(seconds=0),
+            ),
+            actions=[actions.DoNothing()],
+        ),
+    )
+    triggers.load_automation(automation)
+    await automations_session.commit()
+    return automation
+
+
+async def test_same_event_in_expect_and_after_never_reacts_immediately(
+    act: mock.AsyncMock,
+    frozen_time: DateTime,
+    reactive_immediate_expect_and_after: Automation,
+):
+    """Regression test for https://github.com/PrefectHQ/nebula/issues/4201, where
+    having the same event in after and expect causes weird behavior
+
+    Case one: Reactive, within = 0 (immediately fires on all events) -> this will never
+    fire because there's no time for an event to come after itself like this
+    """
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=frozen_time,
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+    act.assert_not_awaited()
+
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=frozen_time + timedelta(seconds=1),
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+    act.assert_not_awaited()
+
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=frozen_time + timedelta(seconds=2),
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+    act.assert_not_awaited()
+
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=frozen_time + timedelta(seconds=3),
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+    act.assert_not_awaited()
+
+
+@pytest.fixture
+async def reactive_extended_expect_and_after(
+    cleared_buckets: None,
+    cleared_automations: None,
+    automations_session: AsyncSession,
+) -> Automation:
+    # Automation for https://github.com/PrefectHQ/nebula/issues/4201
+    automation = await automations.create_automation(
+        automations_session,
+        Automation(
+            name="Both expect and after",
+            trigger=EventTrigger(
+                after={"some-event"},
+                expect={"some-event"},
+                posture=Posture.Reactive,
+                threshold=1,
+                within=timedelta(seconds=5),
+            ),
+            actions=[actions.DoNothing()],
+        ),
+    )
+    triggers.load_automation(automation)
+    await automations_session.commit()
+    return automation
+
+
+async def test_same_event_in_expect_and_after_reacts_after_threshold_is_met(
+    act: mock.AsyncMock,
+    frozen_time: DateTime,
+    reactive_extended_expect_and_after: Automation,
+):
+    """Regression test for https://github.com/PrefectHQ/nebula/issues/4201, where
+    having the same event in after and expect causes weird behavior.
+
+    Case two: Reactive, within > 0 -> this will fire on the second (or `threshold + 1`)
+    occurrence of the event in the window
+    """
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=frozen_time + timedelta(seconds=1),
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+    act.assert_not_awaited()
+
+    act.reset_mock()
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=frozen_time + timedelta(seconds=2),
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+    act.assert_awaited_once()  # we've reached the threshold, fire
+
+    # now the window should have been cleared, so we can fire again
+
+    act.reset_mock()
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=frozen_time + timedelta(seconds=3),
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+    act.assert_not_awaited()  # another hit for the `after`, may fire on the next one
+
+    act.reset_mock()
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=frozen_time + timedelta(seconds=4),
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+    act.assert_awaited_once()  # we've reached the threshold, fire
+
+    # now advance far past the previous windows
+
+    act.reset_mock()
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=frozen_time + timedelta(seconds=61),
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+    act.assert_not_awaited()
+
+    act.reset_mock()
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=frozen_time + timedelta(seconds=62),
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+    act.assert_awaited_once()  # we've reached the threshold, fire
+
+
+@pytest.fixture
+async def proactive_extended_expect_and_after(
+    cleared_buckets: None,
+    cleared_automations: None,
+    automations_session: AsyncSession,
+) -> Automation:
+    # Automation for https://github.com/PrefectHQ/nebula/issues/4201
+    automation = await automations.create_automation(
+        automations_session,
+        Automation(
+            name="Both expect and after",
+            trigger=EventTrigger(
+                after={"some-event"},
+                expect={"some-event"},
+                posture=Posture.Proactive,
+                threshold=2,
+                within=timedelta(seconds=10),
+            ),
+            actions=[actions.DoNothing()],
+        ),
+    )
+    triggers.load_automation(automation)
+    await automations_session.commit()
+    return automation
+
+
+async def test_same_event_in_expect_and_after_proactively_does_not_fire(
+    act: mock.AsyncMock,
+    frozen_time: DateTime,
+    proactive_extended_expect_and_after: Automation,
+):
+    """Regression test for https://github.com/PrefectHQ/nebula/issues/4201, where
+    having the same event in after and expect causes weird behavior
+
+    Case three (negative): Proactive -> this will not fire if get `threshold - 1`
+    events during the window
+    """
+    assert isinstance(proactive_extended_expect_and_after.trigger, EventTrigger)
+
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=frozen_time + timedelta(seconds=1),
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+
+    await triggers.proactive_evaluation(
+        proactive_extended_expect_and_after.trigger,
+        frozen_time + timedelta(seconds=1),
+    )
+    act.assert_not_awaited()  # won't act here, but this should have "armed" the trigger
+
+    act.reset_mock()
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=frozen_time + timedelta(seconds=2),
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+    await triggers.proactive_evaluation(
+        proactive_extended_expect_and_after.trigger,
+        frozen_time + timedelta(seconds=2),
+    )
+    act.assert_not_awaited()  # won't act here, we're within the window
+
+    act.reset_mock()
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=frozen_time + timedelta(seconds=3),
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+    await triggers.proactive_evaluation(
+        proactive_extended_expect_and_after.trigger,
+        frozen_time + timedelta(seconds=3),
+    )
+    act.assert_not_awaited()  # won't act here, we've reached the threshold
+
+    act.reset_mock()
+    await triggers.proactive_evaluation(
+        proactive_extended_expect_and_after.trigger,
+        frozen_time + timedelta(seconds=10),
+    )
+    act.assert_not_awaited()  # won't act here, we've reached the threshold
+
+    act.reset_mock()
+    await triggers.proactive_evaluation(
+        proactive_extended_expect_and_after.trigger,
+        frozen_time + timedelta(seconds=11),
+    )
+    act.assert_not_awaited()  # won't act here, we've reached the threshold
+
+
+async def test_same_event_in_expect_and_after_proactively_fires(
+    act: mock.AsyncMock,
+    frozen_time: DateTime,
+    proactive_extended_expect_and_after: Automation,
+):
+    """Regression test for https://github.com/PrefectHQ/nebula/issues/4201, where
+    having the same event in after and expect causes weird behavior
+
+    Case three (positive): Proactive -> this will fire if we don't get `threshold - 1`
+    events during the window
+    """
+    assert isinstance(proactive_extended_expect_and_after.trigger, EventTrigger)
+
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=frozen_time + timedelta(seconds=1),
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+
+    await triggers.proactive_evaluation(
+        proactive_extended_expect_and_after.trigger,
+        frozen_time + timedelta(seconds=2),
+    )
+    act.assert_not_awaited()  # won't act here, this should have "armed" the trigger
+
+    act.reset_mock()
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=frozen_time + timedelta(seconds=3),
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+    await triggers.proactive_evaluation(
+        proactive_extended_expect_and_after.trigger,
+        frozen_time + timedelta(seconds=4),
+    )
+    act.assert_not_awaited()  # won't act here, we're within the window
+
+    act.reset_mock()
+    await triggers.proactive_evaluation(
+        proactive_extended_expect_and_after.trigger,
+        frozen_time + timedelta(seconds=11),
+    )
+    act.assert_awaited_once()  # act here, we haven't reached the threshold of 2
+
+    act.reset_mock()
+    await triggers.proactive_evaluation(
+        proactive_extended_expect_and_after.trigger,
+        frozen_time + timedelta(seconds=30),
+    )
+    act.assert_not_awaited()  # won't act here, we haven't "armed" the trigger again
+
+
+@pytest.fixture
+async def rapid_fire_automation(
+    work_queue: WorkQueue,
+    cleared_buckets: None,
+    cleared_automations: None,
+    automations_session: AsyncSession,
+) -> Automation:
+    # Automation for https://github.com/PrefectHQ/nebula/issues/4201
+    automation = await automations.create_automation(
+        automations_session,
+        Automation(
+            name="Reacts instantly to each event",
+            trigger=EventTrigger(
+                expect={"some-event"},
+                posture=Posture.Reactive,
+                threshold=1,
+                within=timedelta(seconds=0),
+            ),
+            actions=[actions.DoNothing()],
+        ),
+    )
+    triggers.load_automation(automation)
+    await automations_session.commit()
+    return automation
+
+
+async def test_rapid_fire_events(
+    act: mock.AsyncMock,
+    assert_acted_with: Callable[[Union[Firing, List[Firing]]], None],
+    start_of_test: DateTime,
+    rapid_fire_automation: Automation,
+    automations_session: AsyncSession,
+    frozen_time: DateTime,
+):
+    """Regression test for https://github.com/PrefectHQ/prefect/issues/11199, where very
+    rapidly arriving events wouldn't all trigger an action.
+
+    Note: there's a small false negative rate in this test when we're trying to detect
+    the timing bug, where one out of several dozen runs may accidentally show that we
+    got N out of N actions fired (i.e. like the bug isn't present).  When the bug is
+    fixed, this has 100% accuracy and should not introduce any test flakes.
+    """
+    events = [
+        Event(
+            occurred=start_of_test + timedelta(microseconds=i),
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=UUID(int=i),
+        ).receive()
+        for i in range(50)
+    ]
+
+    random.shuffle(events)
+
+    await asyncio.gather(*[triggers.reactive_evaluation(event) for event in events])
+
+    assert act.await_count == len(events)
+    assert_acted_with(
+        [
+            Firing(
+                trigger=rapid_fire_automation.trigger,
+                trigger_states={TriggerState.Triggered},
+                triggered=frozen_time,  # type: ignore
+                triggering_labels={},
+                triggering_event=event,
+            )
+            for event in events
+        ],
+    )
+
+
+@pytest.fixture
+async def rapid_fire_automation_with_a_threshold(
+    work_queue: WorkQueue,
+    cleared_buckets: None,
+    cleared_automations: None,
+    automations_session: AsyncSession,
+) -> Automation:
+    # Automation for https://github.com/PrefectHQ/nebula/issues/4201
+    automation = await automations.create_automation(
+        automations_session,
+        Automation(
+            name="Excepts 10 events within in sixty seconds",
+            trigger=EventTrigger(
+                expect={"some-event"},
+                posture=Posture.Reactive,
+                threshold=10,
+                within=timedelta(seconds=60),
+            ),
+            actions=[actions.DoNothing()],
+        ),
+    )
+    triggers.load_automation(automation)
+    await automations_session.commit()
+    return automation
+
+
+async def test_rapid_fire_events_with_a_threshold(
+    act: mock.AsyncMock,
+    start_of_test: DateTime,
+    rapid_fire_automation_with_a_threshold: Automation,
+    automations_session: AsyncSession,
+    frozen_time: DateTime,
+):
+    """Regression test for https://github.com/PrefectHQ/nebula/issues/7230, where very
+    rapidly arriving events wouldn't cause a trigger to fire if it had a `threshold` >1
+    and a non-zero `within`.
+    """
+    events = [
+        Event(
+            occurred=start_of_test + timedelta(microseconds=i),
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=UUID(int=i),
+        ).receive()
+        for i in range(10)
+    ]
+
+    # the worst case of this situation is when the events are handled in reverse order,
+    # because the bucket's start time will be the last event's time, and so all of the
+    # subsequent events
+
+    events.reverse()
+    for event in events:
+        await triggers.reactive_evaluation(event)
+
+    act.assert_awaited_once()
+
+    firing: Firing = act.await_args[0][0]  # type: ignore
+    assert isinstance(firing, Firing)
+    assert firing.trigger == rapid_fire_automation_with_a_threshold.trigger
+    assert firing.trigger_states == {TriggerState.Triggered}
+    assert firing.triggered == frozen_time
+    assert firing.triggering_labels == {}
+    assert firing.triggering_event == events[-1]
+
+
+@pytest.fixture
+async def simple_recurring_automation(
+    cleared_buckets: None,
+    cleared_automations: None,
+    automations_session: AsyncSession,
+) -> Automation:
+    automation = await automations.create_automation(
+        automations_session,
+        Automation(
+            name="Expects 1 event every 10 seconds",
+            trigger=EventTrigger(
+                expect={"some-event"},
+                posture=Posture.Reactive,
+                threshold=1,
+                within=timedelta(seconds=10),
+            ),
+            actions=[actions.DoNothing()],
+        ),
+    )
+    triggers.load_automation(automation)
+    await automations_session.commit()
+    return automation
+
+
+async def test_reactive_automation_can_trigger_on_events_arriving_in_the_future(
+    act: mock.AsyncMock,
+    simple_recurring_automation: Automation,
+    start_of_test: DateTime,
+    frozen_time: DateTime,
+):
+    """Regression test for an issue where a simple reactive recurring automation would
+    not trigger when the event arrived slightly in the future."""
+
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=start_of_test,
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+
+    act.assert_awaited_once()
+    act.reset_mock()
+
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=start_of_test + timedelta(seconds=999),
+            event="some-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+
+    act.assert_awaited_once()
+
+
+@pytest.fixture
+async def proactive_flow_run_automation(
+    cleared_buckets: None,
+    cleared_automations: None,
+    automations_session: AsyncSession,
+) -> Automation:
+    """Automation that mirrors real-world flow run monitoring with multiple after states."""
+    automation = await automations.create_automation(
+        automations_session,
+        Automation(
+            name="Monitor stuck flow runs",
+            trigger=EventTrigger(
+                match={"prefect.resource.id": "prefect.flow-run.*"},
+                match_related={},
+                after=[
+                    "prefect.flow-run.Retrying",
+                    "prefect.flow-run.AwaitingRetry",
+                    "prefect.flow-run.Resuming",
+                    "prefect.flow-run.Cancelling",
+                    "prefect.flow-run.Pending",
+                    "prefect.flow-run.AwaitingConcurrencySlot",
+                    "prefect.flow-run.Running",
+                ],
+                expect=["prefect.flow-run.*"],
+                for_each=["prefect.resource.id"],
+                posture=Posture.Proactive,
+                threshold=1,
+                within=timedelta(hours=2),
+            ),
+            actions=[actions.DoNothing()],
+        ),
+    )
+    triggers.load_automation(automation)
+    await automations_session.commit()
+    return automation
+
+
+@pytest.mark.parametrize("evaluator", ["on_time", "delayed", "stopped"])
+async def test_idle_restart_protects_recent_buckets_until_proactive_evaluation(
+    proactive_flow_run_automation: Automation,
+    automations_session: AsyncSession,
+    advance_time: Callable[[timedelta], DateTime],
+    act: mock.AsyncMock,
+    evaluator: str,
+):
+    """Cleanup can run before the first proactive evaluation after a restart."""
+    trigger = proactive_flow_run_automation.trigger
+    assert isinstance(trigger, EventTrigger)
+    now = advance_time(timedelta())
+    buffer = PREFECT_EVENTS_EXPIRED_BUCKET_BUFFER.value()
+    cutoff = now - buffer
+    recent = f"prefect.flow-run.{uuid4()}"
+    stale = f"prefect.flow-run.{uuid4()}"
+    for resource_id, end in [
+        (stale, cutoff - timedelta(seconds=1)),
+        (recent, cutoff + triggers.EVENTS_CLOCK_IDLE_THRESHOLD / 2),
+    ]:
+        await triggers.reactive_evaluation(
+            Event(
+                occurred=end - trigger.within,
+                event="prefect.flow-run.Running",
+                resource={"prefect.resource.id": resource_id},
+                id=uuid4(),
+            ).receive()
+        )
+        assert await triggers.read_bucket(automations_session, trigger, (resource_id,))
+        await automations_session.commit()
+
+    await triggers.reset_events_clock()
+    await triggers.evaluate_proactive_triggers()
+    act.assert_not_awaited()
+    await triggers.periodic_evaluation(
+        advance_time(triggers.EVENTS_CLOCK_IDLE_THRESHOLD)
+    )
+    assert await triggers.read_bucket(automations_session, trigger, (stale,)) is None
+    assert await triggers.read_bucket(automations_session, trigger, (recent,))
+    await automations_session.commit()
+
+    if evaluator == "delayed":
+        # The next cleanup can beat a slightly late proactive tick.
+        interval = get_current_settings().server.events.proactive_granularity
+        await triggers.periodic_evaluation(
+            advance_time(interval + timedelta(milliseconds=100))
+        )
+
+    if evaluator != "stopped":
+        await triggers.evaluate_proactive_triggers()
+        act.assert_awaited_once()
+        assert act.await_args.args[0].triggering_labels == {
+            "prefect.resource.id": recent
+        }
+    else:
+        # A stopped evaluator must not prevent eventual cleanup.
+        await triggers.periodic_evaluation(advance_time(buffer + timedelta(seconds=1)))
+
+    assert await triggers.read_bucket(automations_session, trigger, (recent,)) is None
+
+
+async def test_proactive_flow_run_automation_includes_triggering_event(
+    act: mock.AsyncMock,
+    assert_acted_with: Callable[[Union[Firing, List[Firing]]], None],
+    frozen_time: DateTime,
+    proactive_flow_run_automation: Automation,
+):
+    """Test that proactive automations with same event in after and expect
+    correctly populate the triggering_event field when fired.
+
+    This ensures that when a proactive automation fires, it includes reference
+    to the event that started the trigger (the 'after' event), not just null.
+
+    This tests the special case where:
+    1. The same event (Running) is in both 'after' and 'expect' arrays
+    2. A Running event starts the trigger
+    3. Another Running event arrives within the window (triggering the special case)
+    4. When the window expires without completion, it fires with the triggering_event set
+    """
+    assert isinstance(proactive_flow_run_automation.trigger, EventTrigger)
+
+    flow_run_id = uuid4()
+
+    # Create the first Running event that should start the trigger
+    first_running_event = Event(
+        occurred=frozen_time,
+        event="prefect.flow-run.Running",
+        resource={"prefect.resource.id": f"prefect.flow-run.{flow_run_id}"},
+        related=[],
+        payload={},
+        id=uuid4(),
+    ).receive()
+
+    # Process the first Running event - this starts the trigger
+    await triggers.reactive_evaluation(first_running_event)
+
+    # Verify not fired yet
+    act.assert_not_awaited()
+
+    # Send another Running event within the window (e.g., a heartbeat)
+    # This should trigger the special case condition in event.py lines 189-195
+    second_running_event = Event(
+        occurred=frozen_time + timedelta(minutes=30),
+        event="prefect.flow-run.Running",
+        resource={"prefect.resource.id": f"prefect.flow-run.{flow_run_id}"},
+        related=[],
+        payload={},
+        id=uuid4(),
+    ).receive()
+
+    # Process the second Running event - this hits the special case
+    await triggers.reactive_evaluation(second_running_event)
+
+    # Still shouldn't fire yet (within window)
+    act.assert_not_awaited()
+
+    # After the 2-hour window from the SECOND event, should fire
+    await triggers.proactive_evaluation(
+        proactive_flow_run_automation.trigger,
+        frozen_time + timedelta(minutes=30) + timedelta(hours=2, minutes=1),
+    )
+
+    # Verify the automation fired with the correct triggering_event
+    # The triggering_event should be the second Running event (the one that restarted the bucket)
+    assert_acted_with(
+        Firing(
+            trigger=proactive_flow_run_automation.trigger,
+            trigger_states={TriggerState.Triggered},
+            triggered=frozen_time,  # type: ignore
+            triggering_labels={
+                "prefect.resource.id": f"prefect.flow-run.{flow_run_id}"
+            },
+            triggering_event=second_running_event,  # Should be the second Running event
+        )
+    )
+
+
+@pytest.fixture
+async def zombie_flow_detection_automation(
+    cleared_buckets: None,
+    cleared_automations: None,
+    automations_session: AsyncSession,
+) -> Automation:
+    automation = await automations.create_automation(
+        automations_session,
+        Automation(
+            name="Crash zombie flows",
+            trigger=EventTrigger(
+                match={"prefect.resource.id": "prefect.flow-run.*"},
+                after={"prefect.flow-run.heartbeat"},
+                expect={"prefect.flow-run.*"},
+                for_each={"prefect.resource.id"},
+                posture=Posture.Proactive,
+                threshold=1,
+                within=timedelta(seconds=90),
+            ),
+            actions=[actions.DoNothing()],
+        ),
+    )
+    triggers.load_automation(automation)
+    await automations_session.commit()
+    return automation
+
+
+async def test_zombie_flow_detection_fires_when_heartbeats_stop(
+    act: mock.AsyncMock,
+    assert_acted_with: Callable[[Union[Firing, List[Firing]]], None],
+    frozen_time: DateTime,
+    zombie_flow_detection_automation: Automation,
+):
+    assert isinstance(zombie_flow_detection_automation.trigger, EventTrigger)
+    flow_run_id = uuid4()
+    first_heartbeat = Event(
+        occurred=frozen_time,
+        event="prefect.flow-run.heartbeat",
+        resource={"prefect.resource.id": f"prefect.flow-run.{flow_run_id}"},
+        id=uuid4(),
+    ).receive()
+    second_heartbeat = Event(
+        occurred=frozen_time + timedelta(seconds=30),
+        event="prefect.flow-run.heartbeat",
+        resource={"prefect.resource.id": f"prefect.flow-run.{flow_run_id}"},
+        id=uuid4(),
+    ).receive()
+
+    await triggers.reactive_evaluation(first_heartbeat)
+    await triggers.reactive_evaluation(second_heartbeat)
+    act.assert_not_awaited()
+
+    await triggers.proactive_evaluation(
+        zombie_flow_detection_automation.trigger,
+        frozen_time + timedelta(seconds=31),
+    )
+    act.assert_not_awaited()
+
+    await triggers.proactive_evaluation(
+        zombie_flow_detection_automation.trigger,
+        frozen_time + timedelta(seconds=121),
+    )
+
+    assert_acted_with(
+        Firing(
+            trigger=zombie_flow_detection_automation.trigger,
+            trigger_states={TriggerState.Triggered},
+            triggered=frozen_time,  # type: ignore
+            triggering_labels={
+                "prefect.resource.id": f"prefect.flow-run.{flow_run_id}"
+            },
+            triggering_event=second_heartbeat,
+        )
+    )
+
+
+@pytest.fixture
+async def proactive_extended_expect_and_after_with_threshold_1(
+    cleared_buckets: None,
+    cleared_automations: None,
+    automations_session: AsyncSession,
+) -> Automation:
+    automation = await automations.create_automation(
+        automations_session,
+        Automation(
+            name="Both expect and after",
+            trigger=EventTrigger(
+                for_each=["prefect.resource.id"],
+                after=["some-event"],
+                expect=["some-event"],
+                posture=Posture.Proactive,
+                threshold=1,
+                within=timedelta(minutes=5),
+            ),
+            actions=[actions.DoNothing()],
+        ),
+    )
+    triggers.load_automation(automation)
+    await automations_session.commit()
+    return automation
+
+
+async def test_same_event_in_expect_and_after_proactively_fires_with_for_each_threshold_1(
+    act: mock.AsyncMock,
+    frozen_time: DateTime,
+    proactive_extended_expect_and_after_with_threshold_1: Automation,
+):
+    """
+    During the test, an event is emitted every minute starting at t=1.
+    Proactive automations are run every 5 minutes, starting at t=0
+    """
+    assert isinstance(
+        proactive_extended_expect_and_after_with_threshold_1.trigger, EventTrigger
+    )
+
+    evaluate_proactive_times = range(0, 15, 5)
+    heartbeat_times = range(1, 3)
+
+    for minute in range(0, 11):
+        if minute in evaluate_proactive_times:
+            act.reset_mock()
+            await triggers.proactive_evaluation(
+                proactive_extended_expect_and_after_with_threshold_1.trigger,
+                frozen_time + timedelta(minutes=minute),
+            )
+
+            if minute != 10:
+                act.assert_not_awaited()
+            else:
+                act.assert_awaited_once()
+
+        if minute in heartbeat_times:
+            await triggers.reactive_evaluation(
+                Event(
+                    occurred=frozen_time + timedelta(minutes=minute),
+                    event="some-event",
+                    resource={"prefect.resource.id": "some.resource"},
+                    id=uuid4(),
+                ).receive()
+            )
+
+
+@pytest.fixture
+async def counting_after_automation(
+    cleared_buckets: None,
+    cleared_automations: None,
+    automations_session: AsyncSession,
+) -> Automation:
+    automation = await automations.create_automation(
+        automations_session,
+        Automation(
+            name="Counts expected events after a starting event",
+            trigger=EventTrigger(
+                after={"start-event"},
+                expect={"counted-event"},
+                posture=Posture.Reactive,
+                threshold=1000,
+                within=timedelta(hours=1),
+            ),
+            actions=[actions.DoNothing()],
+        ),
+    )
+    triggers.load_automation(automation)
+    await automations_session.commit()
+    return automation
+
+
+async def test_concurrent_bucket_updates_count_each_event_once(
+    act: mock.AsyncMock,
+    start_of_test: DateTime,
+    counting_after_automation: Automation,
+    automations_session: AsyncSession,
+):
+    """Regression test for https://github.com/PrefectHQ/prefect/issues/23470, where
+    concurrent events reading and then updating the same bucket failed on SQLite with
+    "database is locked"."""
+    await triggers.reactive_evaluation(
+        Event(
+            occurred=start_of_test,
+            event="start-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+    )
+
+    events = [
+        Event(
+            occurred=start_of_test + timedelta(milliseconds=i + 1),
+            event="counted-event",
+            resource={"prefect.resource.id": "some.resource"},
+            id=uuid4(),
+        ).receive()
+        for i in range(25)
+    ]
+
+    await asyncio.gather(*[triggers.reactive_evaluation(event) for event in events])
+
+    bucket = await triggers.read_bucket(
+        automations_session, counting_after_automation.trigger, ()
+    )
+    assert bucket
+    assert bucket.count == len(events)
+    act.assert_not_awaited()
+
+
+@pytest.fixture
+async def bucketed_automation(
+    cleared_buckets: None,
+    cleared_automations: None,
+    automations_session: AsyncSession,
+) -> Automation:
+    automation = await automations.create_automation(
+        automations_session,
+        Automation(
+            name="Counts events into a bucket",
+            trigger=EventTrigger(
+                expect={"counted-event"},
+                posture=Posture.Reactive,
+                threshold=1000,
+                within=timedelta(hours=1),
+            ),
+            actions=[actions.DoNothing()],
+        ),
+    )
+    triggers.load_automation(automation)
+    await automations_session.commit()
+    return automation
+
+
+async def test_read_bucket_tolerates_bucket_deleted_after_select(
+    db: PrefectDBInterface,
+    start_of_test: DateTime,
+    bucketed_automation: Automation,
+    automations_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Regression test for https://github.com/PrefectHQ/prefect/issues/23603, where a
+    bucket deleted by a concurrent evaluation between reading it and refreshing it
+    raised `InvalidRequestError: Could not refresh instance`."""
+    trigger = bucketed_automation.trigger
+    assert isinstance(trigger, EventTrigger)
+
+    await triggers.start_new_bucket(
+        automations_session,
+        trigger,
+        bucketing_key=(),
+        start=start_of_test,
+        end=start_of_test + timedelta(hours=1),
+        count=0,
+    )
+    await automations_session.commit()
+
+    original_execute = automations_session.execute
+    deleted = False
+
+    async def execute_then_delete_bucket(statement: Any, *args: Any, **kwargs: Any):
+        nonlocal deleted
+        result = await original_execute(statement, *args, **kwargs)
+        if not deleted and isinstance(statement, sa.Select):
+            deleted = True
+            # Simulate another transaction deleting the bucket right after the read
+            await original_execute(
+                sa.delete(db.AutomationBucket)
+                .where(db.AutomationBucket.trigger_id == trigger.id)
+                .execution_options(synchronize_session=False)
+            )
+        return result
+
+    monkeypatch.setattr(automations_session, "execute", execute_then_delete_bucket)
+
+    bucket = await triggers.read_bucket(automations_session, trigger, ())
+
+    assert deleted
+    assert bucket
+    assert bucket.trigger_id == trigger.id
+
+
+async def test_increment_bucket_returns_fresh_bucket_from_identity_map(
+    start_of_test: DateTime,
+    bucketed_automation: Automation,
+    automations_session: AsyncSession,
+):
+    trigger = bucketed_automation.trigger
+    assert isinstance(trigger, EventTrigger)
+
+    bucket = await triggers.start_new_bucket(
+        automations_session,
+        trigger,
+        bucketing_key=(),
+        start=start_of_test,
+        end=start_of_test + timedelta(hours=1),
+        count=1,
+    )
+    assert bucket.count == 1
+
+    incremented = await triggers.increment_bucket(
+        automations_session, bucket, count=2, last_event=None
+    )
+
+    assert incremented is bucket
+    assert incremented.count == 3
+
+
+def _heartbeat_automation(name: str = "no heartbeat for 10 minutes") -> Automation:
+    return Automation(
+        name=name,
+        trigger=EventTrigger(
+            match={"prefect.resource.id": "some.*"},
+            after={"heartbeat"},
+            expect={"heartbeat"},
+            for_each={"prefect.resource.id"},
+            posture=Posture.Proactive,
+            threshold=1,
+            within=timedelta(minutes=10),
+        ),
+        actions=[actions.DoNothing()],
+    )
+
+
+@pytest.fixture
+async def heartbeat_automation(
+    cleared_buckets: None,
+    cleared_automations: None,
+    automations_session: AsyncSession,
+) -> Automation:
+    automation = await automations.create_automation(
+        automations_session, _heartbeat_automation()
+    )
+    triggers.load_automation(automation)
+    await automations_session.commit()
+    return automation
+
+
+def _delayed_heartbeat(now: DateTime) -> ReceivedEvent:
+    return Event(
+        occurred=now - timedelta(hours=2),
+        event="heartbeat",
+        resource={"prefect.resource.id": "some.resource"},
+        id=uuid4(),
+    ).receive()
+
+
+async def test_restarting_while_behind_keeps_buckets_open_in_event_time(
+    heartbeat_automation: Automation,
+    automations_session: AsyncSession,
+    frozen_time: DateTime,
+):
+    """Regression test for https://github.com/PrefectHQ/prefect/issues/23942, where a
+    restarted triggers process assumed it was caught up and swept buckets that were
+    still open in event time"""
+    await triggers.reactive_evaluation(_delayed_heartbeat(frozen_time))
+
+    # The process restarts and runs its first periodic pass.
+    await triggers.reset_events_clock()
+    await triggers.periodic_evaluation(frozen_time)
+
+    trigger = triggers.triggers[heartbeat_automation.trigger.id]
+    assert await triggers.read_bucket(automations_session, trigger, ("some.resource",))
+
+
+async def test_periodic_evaluation_uses_the_offset_it_checked(
+    heartbeat_automation: Automation,
+    automations_session: AsyncSession,
+    frozen_time: DateTime,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Regression test for https://github.com/PrefectHQ/prefect/issues/23942, where a
+    reset between checking the clock and reading its offset swept with wall time"""
+    await triggers.reactive_evaluation(_delayed_heartbeat(frozen_time))
+
+    original_get_offset = triggers.get_known_events_clock_offset
+
+    async def reset_after_checking(now: DateTime) -> float | None:
+        offset = await original_get_offset(now)
+        # Consumer shutdown can reset the clock right after the check.
+        await triggers.reset_events_clock()
+        return offset
+
+    monkeypatch.setattr(triggers, "get_known_events_clock_offset", reset_after_checking)
+    await triggers.periodic_evaluation(frozen_time)
+
+    trigger = triggers.triggers[heartbeat_automation.trigger.id]
+    assert await triggers.read_bucket(automations_session, trigger, ("some.resource",))
+
+
+@pytest.mark.parametrize("delay", [timedelta(), triggers.EVENTS_CLOCK_IDLE_THRESHOLD])
+async def test_lost_followers_on_restart_do_not_sweep_buckets_open_in_event_time(
+    heartbeat_automation: Automation,
+    automations_session: AsyncSession,
+    advance_time: Callable[[timedelta], DateTime],
+    delay: timedelta,
+):
+    """Regression test for https://github.com/PrefectHQ/prefect/issues/23942, where
+    handling a lost follower during the first periodic pass made the clock known,
+    but the sweep still used the wall-time cutoff computed before it"""
+    heartbeat = _delayed_heartbeat(advance_time(timedelta()))
+    await triggers.reactive_evaluation(heartbeat)
+
+    # The follower becomes eligible for replay just before this sweep, either
+    # on restart or once the idle fallback starts using wall time.
+    lost_follower = Event(
+        occurred=heartbeat.occurred,
+        event="heartbeat",
+        resource={"prefect.resource.id": "some.other-resource"},
+        id=uuid4(),
+        follows=uuid4(),
+    ).receive()
+    with temporary_settings(
+        updates={
+            PREFECT_SERVER_EVENTS_CAUSAL_ORDERING: "prefect.server.events.ordering.db"
+        }
+    ):
+        with pytest.raises(triggers.EventArrivedEarly):
+            await triggers.reactive_evaluation(lost_follower)
+
+        advance_time(triggers.PRECEDING_EVENT_LOOKBACK - delay + timedelta(seconds=1))
+        await triggers.reset_events_clock()
+        await triggers.periodic_evaluation(advance_time(delay))
+
+    trigger = triggers.triggers[heartbeat_automation.trigger.id]
+    assert await triggers.read_bucket(automations_session, trigger, ("some.resource",))
+    assert await triggers.read_bucket(
+        automations_session, trigger, ("some.other-resource",)
+    )
+
+
+async def test_proactive_batch_waits_when_the_events_clock_is_reset(
+    cleared_buckets: None,
+    cleared_automations: None,
+    automations_session: AsyncSession,
+    frozen_time: DateTime,
+    monkeypatch: pytest.MonkeyPatch,
+    act: mock.AsyncMock,
+):
+    loaded: list[Automation] = []
+    for index in range(2):
+        automation = await automations.create_automation(
+            automations_session,
+            _heartbeat_automation(f"no heartbeat for 10 minutes {index}"),
+        )
+        triggers.load_automation(automation)
+        loaded.append(automation)
+    await automations_session.commit()
+
+    event = _delayed_heartbeat(frozen_time)
+    await triggers.reactive_evaluation(event)
+    original_evaluation = triggers.proactive_evaluation
+
+    async def reset_after_first(
+        trigger: EventTrigger, as_of: DateTime, offset: float | None = None
+    ) -> DateTime:
+        run_again_at = await original_evaluation(trigger, as_of, offset)
+        if trigger.id == loaded[0].trigger.id:
+            # Consumer shutdown can reset the clock during a proactive batch.
+            await triggers.reset_events_clock()
+        return run_again_at
+
+    monkeypatch.setattr(triggers, "proactive_evaluation", reset_after_first)
+    await triggers.evaluate_proactive_triggers()
+
+    act.assert_not_awaited()
+    deferred_trigger = triggers.triggers[loaded[1].trigger.id]
+    assert deferred_trigger.id not in triggers.next_proactive_runs
+    assert await triggers.read_bucket(
+        automations_session, deferred_trigger, ("some.resource",)
+    )
+
+    # The skipped trigger remains eligible once the consumer handles another event.
+    monkeypatch.setattr(triggers, "proactive_evaluation", original_evaluation)
+    await triggers.update_events_clock(event)
+    await triggers.evaluate_proactive_triggers()
+
+    act.assert_not_awaited()
+    assert deferred_trigger.id in triggers.next_proactive_runs
