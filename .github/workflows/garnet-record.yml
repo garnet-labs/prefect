@@ -1,0 +1,62 @@
+name: Garnet Runtime Visibility
+
+on:
+  pull_request:
+    branches: ["shadow/base/**"]
+  push:
+    branches: ["shadow/base/**"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: garnet-record-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  install-test:
+    name: Dependency install (recorded)
+    if: >-
+      github.repository == 'garnet-labs/prefect' &&
+      startsWith(github.base_ref || github.ref_name, 'shadow/base/') &&
+      (github.event_name != 'pull_request' ||
+        (github.event.pull_request.head.repo.full_name == github.repository &&
+         startsWith(github.head_ref, 'shadow/pr/')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: startsWith(github.base_ref || github.ref_name, 'shadow/base/ui/')
+        with:
+          node-version-file: ".nvmrc"
+          package-manager-cache: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: startsWith(github.base_ref || github.ref_name, 'shadow/base/ui-v2/')
+        with:
+          node-version-file: "ui-v2/.nvmrc"
+          package-manager-cache: false
+      - uses: garnet-org/action@24833a47c19aad605bb10bcd9b8cad8f318ca187 # v2.6.0
+      - name: Install Python dependencies
+        run: uv sync --locked
+      - name: Install ui dependencies
+        if: startsWith(github.base_ref || github.ref_name, 'shadow/base/ui/')
+        working-directory: ui
+        run: npm ci
+      - name: Install ui-v2 dependencies
+        if: startsWith(github.base_ref || github.ref_name, 'shadow/base/ui-v2/')
+        working-directory: ui-v2
+        run: npm ci
+      - name: Let sensor settle
+        if: always()
+        run: sleep 30

@@ -1,0 +1,42 @@
+---
+title: prefect.logging.formatters
+sidebarTitle: formatters
+description: "API reference for the prefect.logging.formatters module."
+---
+
+## Functions
+
+### `format_exception_info` <sup><a href="https://github.com/PrefectHQ/prefect/blob/main/src/prefect/logging/formatters.py#L36" target="_blank"><Icon icon="github" style="width: 14px; height: 14px;" /></a></sup>
+
+```python
+format_exception_info(exc_info: ExceptionInfoType) -> dict[str, Any]
+```
+
+## Classes
+
+### `JsonFormatter` <sup><a href="https://github.com/PrefectHQ/prefect/blob/main/src/prefect/logging/formatters.py#L54" target="_blank"><Icon icon="github" style="width: 14px; height: 14px;" /></a></sup>
+
+
+Formats log records as a JSON string.
+
+The format may be specified as "pretty" to format the JSON with indents and
+newlines.
+
+
+**Methods:**
+
+#### `format` <sup><a href="https://github.com/PrefectHQ/prefect/blob/main/src/prefect/logging/formatters.py#L76" target="_blank"><Icon icon="github" style="width: 14px; height: 14px;" /></a></sup>
+
+```python
+format(self, record: logging.LogRecord) -> str
+```
+
+### `PrefectFormatter` <sup><a href="https://github.com/PrefectHQ/prefect/blob/main/src/prefect/logging/formatters.py#L96" target="_blank"><Icon icon="github" style="width: 14px; height: 14px;" /></a></sup>
+
+**Methods:**
+
+#### `formatMessage` <sup><a href="https://github.com/PrefectHQ/prefect/blob/main/src/prefect/logging/formatters.py#L143" target="_blank"><Icon icon="github" style="width: 14px; height: 14px;" /></a></sup>
+
+```python
+formatMessage(self, record: logging.LogRecord) -> str
+```
